@@ -1,147 +1,151 @@
 /**
  * Partner application API service.
- * Connects directly to the RAG backend API (gomzi-nutrition-rag-api)
- * and feeds incoming trainer applications into the RAG Admin Panel (gomzi-nutrition-rag-admin).
+ * Connects to the RAG backend API (gomzi-nutrition-rag-api), storing applications
+ * in both the New RAG Admin Pro-Partner Portal and the Old Admin inquiry panel,
+ * with Email OTP verification via `/public/v1/inquiry-otp/*`.
  */
 
-const DEFAULT_TIMEOUT_MS = 45000; // 45s for file uploads over mobile connections
+const DEFAULT_TIMEOUT_MS = 20000;
 
-// Loaded exclusively from environment variable (.env)
-const API_BASE_URL = (
-  import.meta.env?.VITE_API_URL ||
-  import.meta.env?.VITE_API_BASE_URL ||
-  ""
-).replace(/\/+$/, "");
+export function getApiBaseUrl() {
+  const configured = (
+    import.meta.env?.VITE_API_URL ||
+    import.meta.env?.VITE_API_BASE_URL ||
+    ""
+  ).trim();
+  if (configured) return configured.replace(/\/+$/, "");
+  const isLocalHost =
+    typeof window !== "undefined" &&
+    ["localhost", "127.0.0.1"].includes(window.location.hostname);
+  return isLocalHost ? "http://localhost:3005" : "https://api.ragnutrition.in";
+}
 
-/**
- * Uploads a single document (certificate, ID, or photo) to the backend S3 endpoint.
- * Gracefully degrades if file upload service is offline.
- */
-async function uploadSingleFile(apiBase, file, remark) {
-  if (!file || !(file instanceof File) || file.size === 0) return null;
-  const uploadData = new FormData();
-  uploadData.append("files", file);
-
-  try {
-    const res = await fetch(`${apiBase}/public/v1/file-upload`, {
-      method: "POST",
-      body: uploadData,
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const key = json?.data?.fileURLs?.[0];
-      if (key) {
-        const url = key.startsWith("http") ? key : `https://files.fggroup.in/${key}`;
-        return { url, remark, key };
-      }
-    }
-  } catch (err) {
-    console.warn(`[File Upload Warning] Could not upload ${remark}:`, err);
-  }
-  return null;
+export function normalizePhoneInput(raw) {
+  let digits = String(raw || "").replace(/\D+/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  return digits;
 }
 
 /**
- * Submits partner application form data to the backend endpoint.
- * Compatible with RAG Admin Pro Partner inquiry schema.
+ * Resolves a sales/partner referral code (?ref=...) for attribution display.
+ */
+export async function fetchReferrer(refCode, options = {}) {
+  const cleanRef = String(refCode || "").trim();
+  if (!cleanRef) return null;
+  const apiBase = (options.apiBaseUrl || getApiBaseUrl()).replace(/\/+$/, "");
+
+  try {
+    const res = await fetch(
+      `${apiBase}/pro-partner/v1/apply?ref=${encodeURIComponent(cleanRef)}`
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json?.referrer || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sends a 6-digit verification OTP to the applicant's email before final submission.
+ */
+export async function sendInquiryOtp({ email, name }, options = {}) {
+  const apiBase = (options.apiBaseUrl || getApiBaseUrl()).replace(/\/+$/, "");
+  const res = await fetch(`${apiBase}/public/v1/inquiry-otp/send`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: String(email || "").trim().toLowerCase(),
+      name: String(name || "").trim() || "Applicant",
+    }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || Number(json?.status) >= 400) {
+    throw new Error(
+      json?.message || `Failed to send verification OTP (HTTP ${res.status})`
+    );
+  }
+  const data = json?.data || json || {};
+  return {
+    verification_id: data.verification_id || "",
+    dev_otp: data.dev_otp || "",
+    message: json?.message || "",
+  };
+}
+
+/**
+ * Verifies the 6-digit OTP entered by the applicant.
+ */
+export async function verifyInquiryOtp({ verification_id, otp }, options = {}) {
+  const apiBase = (options.apiBaseUrl || getApiBaseUrl()).replace(/\/+$/, "");
+  const res = await fetch(`${apiBase}/public/v1/inquiry-otp/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      verification_id: String(verification_id || "").trim(),
+      otp: String(otp || "").trim(),
+    }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || Number(json?.status) >= 400) {
+    throw new Error(json?.message || "Invalid or expired OTP. Please try again.");
+  }
+  return json;
+}
+
+/**
+ * Submits short Pro-Partner application data to `/pro-partner/v1/apply`,
+ * which writes to the New RAG Admin leads store and mirrors to Old Admin.
  *
- * @param {FormData} formData - Multipart form data including text fields and binary files.
- * @param {Object} [options] - Optional configurations.
- * @param {string} [options.apiBaseUrl] - Custom API base URL.
- * @param {number} [options.timeoutMs] - Timeout in milliseconds.
+ * @param {Object|FormData} formInput - Plain payload or FormData matching Pro-Partner fields.
+ * @param {Object} [options] - Optional overrides (`apiBaseUrl`, `timeoutMs`).
  * @returns {Promise<Object>} Resolves with JSON response on success.
  */
-export async function submitApplication(formData, options = {}) {
-  const apiBase = (options.apiBaseUrl || API_BASE_URL).replace(/\/+$/, "");
+export async function submitApplication(formInput, options = {}) {
+  const apiBase = (options.apiBaseUrl || getApiBaseUrl()).replace(/\/+$/, "");
   const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
 
-  // Extract fields from formData
-  const fullName = formData.get("fullName")?.toString().trim() || "";
-  const email = formData.get("email")?.toString().trim() || "";
-  const phone = formData.get("phone")?.toString().trim() || "";
-  const age = formData.get("age")?.toString().trim() || "";
-  const address = formData.get("address")?.toString().trim() || "";
-  const city = formData.get("city")?.toString().trim() || "";
-  const state = formData.get("state")?.toString().trim() || "";
-  const pincode = formData.get("pincode")?.toString().trim() || "";
+  const readField = (key, fallbackKey) => {
+    if (formInput instanceof FormData) {
+      return (
+        formInput.get(key)?.toString() ||
+        (fallbackKey ? formInput.get(fallbackKey)?.toString() : "") ||
+        ""
+      ).trim();
+    }
+    return String(
+      formInput?.[key] ?? (fallbackKey ? formInput?.[fallbackKey] : "") ?? ""
+    ).trim();
+  };
 
-  const certificationName = formData.get("certificationName")?.toString().trim() || "";
-  const certifyingInstitute = formData.get("certifyingInstitute")?.toString().trim() || "";
-  const certificationYear = formData.get("certificationYear")?.toString().trim() || "";
-  const experienceYears = formData.get("experienceYears")?.toString().trim() || "";
-  const idType = formData.get("idType")?.toString().trim() || "";
+  const verificationId = readField("verification_id");
+  const emailVerifiedRaw =
+    formInput instanceof FormData
+      ? formInput.get("email_verified")
+      : formInput?.email_verified;
 
-  const activeClients = formData.get("activeClients")?.toString().trim() || "";
-  const feePerClient = formData.get("feePerClient")?.toString().trim() || "";
-  const instagram = formData.get("instagram")?.toString().trim() || "";
-  const facebookOrYoutube = formData.get("facebookOrYoutube")?.toString().trim() || "";
-  const trainingMode = formData.get("trainingMode")?.toString().trim() || "Certified Personal Trainer";
-
-  // Handle document uploads in parallel
-  const certificateFile = formData.get("certificate");
-  const photoFile = formData.get("photo");
-  const idProofFile = formData.get("idProof");
-
-  const [certUpload, photoUpload, idUpload] = await Promise.all([
-    uploadSingleFile(apiBase, certificateFile, "Certification Document"),
-    uploadSingleFile(apiBase, photoFile, "Trainer Photo"),
-    uploadSingleFile(apiBase, idProofFile, "Govt ID Proof"),
-  ]);
-
-  const files = [];
-  if (certUpload) files.push({ url: certUpload.url, remark: certUpload.remark });
-  if (photoUpload) files.push({ url: photoUpload.url, remark: photoUpload.remark });
-  if (idUpload) files.push({ url: idUpload.url, remark: idUpload.remark });
-
-  // Format sales potential badge string for Admin Panel Table
-  const salesPotential = feePerClient && activeClients
-    ? `${activeClients} Clients @ ₹${feePerClient}/mo`
-    : activeClients ? `${activeClients} Active Clients` : "High Potential Trainer";
-
-  // Construct standard RAG Pro Partner Inquiry payload
   const payload = {
-    name: fullName,
-    email: email,
-    mobile: phone,
-    message: `RAG Pro Partner Application - ${fullName} (${trainingMode}, ${experienceYears || 0} yrs exp, ${activeClients || 0} clients)`,
-    subject: "RAG Pro Partner Application",
-    source: "ragnutrition",
-    details: {
-      inquiryType: "partner",
-      full_name: fullName,
-      age: age,
-      email: email,
-      mobile: phone,
-      whatsapp: phone,
-      address: address,
-      city: city,
-      state: state,
-      pincode: pincode,
-      employment_type: trainingMode,
-      experience_years: String(experienceYears || 0),
-      active_clients: String(activeClients || ""),
-      higher_education: certificationName,
-      certifying_institute: certifyingInstitute,
-      certification_year: String(certificationYear || ""),
-      fee_per_client: String(feePerClient || ""),
-      id_type: idType,
-      recommend_supplements: true,
-      sales_potential: salesPotential,
-      instagram: instagram,
-      social_link: facebookOrYoutube,
-      certification_url: certUpload?.url || "",
-      photo_url: photoUpload?.url || "",
-      id_proof_url: idUpload?.url || "",
-      consent: formData.get("consent") === "yes",
-    },
-    files: files.length > 0 ? files : undefined,
+    name: readField("name", "fullName"),
+    phone: normalizePhoneInput(readField("phone", "mobile")),
+    email: readField("email").toLowerCase(),
+    city: readField("city"),
+    instagram: readField("instagram"),
+    clients_range: readField("clients_range", "activeClients"),
+    certified: readField("certified") || "Yes",
+    institute: readField("institute", "certifyingInstitute"),
+    ref: readField("ref", "ref_code") || undefined,
+    source: readField("source") || undefined,
+    verification_id: verificationId || undefined,
+    email_verified: Boolean(emailVerifiedRaw || verificationId),
+    applied_from: "gomzi-partner-landing",
   };
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch(`${apiBase}/public/v1/contact-inquiry`, {
+    const res = await fetch(`${apiBase}/pro-partner/v1/apply`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -152,29 +156,28 @@ export async function submitApplication(formData, options = {}) {
 
     clearTimeout(timeoutId);
 
-    if (!res.ok) {
-      let errorPayload = null;
-      try {
-        errorPayload = await res.json();
-      } catch {
-        errorPayload = null;
-      }
-      const message = errorPayload?.message || `Application submission failed (HTTP ${res.status})`;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      const message =
+        data?.message ||
+        data?.error ||
+        `Application submission failed (HTTP ${res.status})`;
       const error = new Error(message);
       error.status = res.status;
-      error.payload = errorPayload;
+      error.payload = data;
       throw error;
     }
 
-    return await res.json().catch(() => ({ success: true }));
+    return data;
   } catch (err) {
     clearTimeout(timeoutId);
 
     if (err.name === "AbortError") {
-      throw new Error(`Request timed out after ${timeoutMs / 1000} seconds. Please check your network connection and retry.`);
+      throw new Error(
+        `Request timed out after ${timeoutMs / 1000} seconds. Please check your network connection and retry.`
+      );
     }
 
-    // Telemetry / logging hook
     if (typeof window !== "undefined" && window.reportError) {
       window.reportError(err);
     }

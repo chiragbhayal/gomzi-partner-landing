@@ -49,7 +49,7 @@ export const COMPARISON = [
 export const STEPS = [
   {
     title: "Apply online",
-    text: "Fill the short form with your details, certification, ID proof, client base and social links.",
+    text: "Fill the short form with your details, certification status, client base and Instagram.",
   },
   {
     title: "Review in 24 hours",

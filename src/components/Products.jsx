@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { Icon } from "./common/Icons";
+import { getApiBaseUrl } from "../services/api";
 
 export default function Products() {
   const [activeCategory, setActiveCategory] = useState("all");
@@ -20,11 +21,7 @@ export default function Products() {
     const timeoutId = setTimeout(() => controller.abort(), 6000);
 
     try {
-      const apiBase = (
-        import.meta.env?.VITE_API_URL ||
-        import.meta.env?.VITE_API_BASE_URL ||
-        "http://localhost:3005"
-      ).replace(/\/+$/, "");
+      const apiBase = getApiBaseUrl();
 
       const res = await fetch(`${apiBase}/public/v1/products?limit=500`, {
         signal: controller.signal,

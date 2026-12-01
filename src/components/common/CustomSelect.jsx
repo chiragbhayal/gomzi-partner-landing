@@ -166,7 +166,7 @@ export default function CustomSelect({
     if (isOpen && listboxRef.current && focusedIndex >= 0) {
       const items = listboxRef.current.querySelectorAll(".gz-custom-select-option");
       if (items[focusedIndex]) {
-        items[focusedIndex].scrollIntoView({ block: "nearest" });
+        items[focusedIndex].scrollIntoView?.({ block: "nearest" });
       }
     }
   }, [isOpen, focusedIndex]);
