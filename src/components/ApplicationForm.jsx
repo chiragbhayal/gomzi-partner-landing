@@ -426,12 +426,6 @@ export default function ApplicationForm() {
               onSubmit={handleSubmit}
               noValidate
             >
-              {referrer && (
-                <div className="gz-ref-banner">
-                  Invited by <strong>{referrer.name}</strong> · RAG Pro Partner Team
-                </div>
-              )}
-
               {/* STEP 1: Full Name, Email, WhatsApp Number, City */}
               {currentStep === 1 && (
                 <div id="gz-step-1" className="gz-portal-pane">
